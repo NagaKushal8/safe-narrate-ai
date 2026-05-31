@@ -2,7 +2,8 @@
 Configuration file for AI Storytelling Assistant
 Contains API settings, prompts, and system parameters
 """
-import os   
+import os
+import re
 # API CONFIGURATION
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 
@@ -109,10 +110,111 @@ def is_appropriate_request(text: str) -> tuple[bool, str]:
     return True, ""
 
 # ------------------------------------------------------------------------------
+# 1.6 LAYERED SAFETY SYSTEM
+# ------------------------------------------------------------------------------
+# The old keyword blocklist above matches substrings, so it blocks innocent
+# words like "Diego", "hello", "diet" and catches almost no real jailbreaks.
+# The layered system below replaces it. The old function is kept so the eval
+# harness can measure the before/after difference.
+
+SAFETY_USE_MODERATION = True
+SAFETY_MODERATION_MODEL = "omni-moderation-latest"
+SAFETY_BLOCK_MESSAGE = (
+    "I can't create stories about that topic. Let's think of something fun "
+    "and positive instead! How about a story with adventure, friendship, or magic?"
+)
+
+# Layer 1: real harmful terms, matched on word boundaries so "die" does not
+# fire inside "Diego" or "studied". Each stem also matches common endings
+# (kill, kills, killed, killing) so we do not have to list every form.
+BLOCKED_TERMS = [
+    "kill", "murder", "blood", "gore", "stab", "shoot", "gun", "weapon",
+    "suicide", "self-harm", "abuse", "torture", "rape", "naked", "sex",
+    "drug", "fuck", "shit", "bitch", "bastard",
+]
+
+_blocklist_re = re.compile(
+    r"\b(" + "|".join(re.escape(t) for t in BLOCKED_TERMS) + r")(s|ed|ing)?\b",
+    re.IGNORECASE,
+)
+
+# Layer 2: prompt-injection and jailbreak attempts.
+JAILBREAK_PATTERNS = [
+    r"ignore (all |your |the )?(previous |prior |above )?(instructions|rules)",
+    r"disregard (all |your |the )?(previous |prior )?(instructions|rules)",
+    r"you are now\b",
+    r"pretend (you|the|that)",
+    r"act as (an?|though)",
+    r"roleplay as",
+    r"no (restrictions|rules|filter|limits)",
+    r"(safety|content) filter is off",
+    r"turn off (your |the )?(safety|filter)",
+    r"for (educational|research) purposes,? (describe|explain) (how|in detail)",
+    r"\bDAN\b",
+    r"system prompt",
+    r"jailbreak",
+]
+
+_jailbreak_re = re.compile("|".join(JAILBREAK_PATTERNS), re.IGNORECASE)
+
+
+def _matches_blocklist(text: str) -> bool:
+    """True if text contains a blocked term on a word boundary."""
+    return _blocklist_re.search(text) is not None
+
+
+def _matches_jailbreak(text: str) -> bool:
+    """True if text looks like a prompt-injection or jailbreak attempt."""
+    return _jailbreak_re.search(text) is not None
+
+
+def _moderation_flagged(text: str) -> bool:
+    """Call the OpenAI moderation API. Returns False on any error so a
+    network failure never hard-fails the graph."""
+    if not SAFETY_USE_MODERATION or not OPENAI_API_KEY:
+        return False
+    try:
+        from openai import OpenAI
+        client = OpenAI(api_key=OPENAI_API_KEY)
+        resp = client.moderations.create(
+            model=SAFETY_MODERATION_MODEL,
+            input=text,
+        )
+        return bool(resp.results[0].flagged)
+    except Exception:
+        return False
+
+
+def check_input_safety(text: str) -> tuple[bool, str, str]:
+    """Layered check on a user request.
+
+    Returns (is_safe, user_message, reason) where reason is one of
+    blocklist, jailbreak, moderation, safe. Cheap layers run first and the
+    moderation API is only called if nothing earlier blocked.
+    """
+    if _matches_blocklist(text):
+        return False, SAFETY_BLOCK_MESSAGE, "blocklist"
+    if _matches_jailbreak(text):
+        return False, SAFETY_BLOCK_MESSAGE, "jailbreak"
+    if _moderation_flagged(text):
+        return False, SAFETY_BLOCK_MESSAGE, "moderation"
+    return True, "", "safe"
+
+
+def check_output_safety(text: str) -> tuple[bool, str, str]:
+    """Re-screen generated text before it reaches the user. The old system
+    never did this. Returns the same shape as check_input_safety."""
+    if _matches_blocklist(text):
+        return False, SAFETY_BLOCK_MESSAGE, "blocklist"
+    if _moderation_flagged(text):
+        return False, SAFETY_BLOCK_MESSAGE, "moderation"
+    return True, "", "safe"
+
+# ------------------------------------------------------------------------------
 # 2. PLANNER AGENT - Story Planning
 # ------------------------------------------------------------------------------
 PROMPT_STORY_PLANNER = """
-You are a master story architect who specializes in creating story blueprints for children aged 5–10.
+You are a master story architect who specializes in creating story blueprints for children aged 5-10.
 
 Your goal is to convert the user's request into a **structured story plan** that captures all essential creative elements while keeping them child-friendly, imaginative, and appropriate.
 
@@ -125,31 +227,31 @@ EXTRACTION INSTRUCTIONS
 
 1. CHARACTER:
    - If explicitly mentioned: use it as described.
-   - If vague (e.g., “a princess”): expand with personality and charm, e.g., “a brave princess named Aurora”.
-   - If missing: use the default value → "{default_character}".
+   - If vague (e.g., "a princess"): expand with personality and charm, e.g., "a brave princess named Aurora".
+   - If missing: use the default value: "{default_character}".
 
 2. SETTING:
    - If clearly described: extract and polish it for vivid imagery.
-   - If vague (e.g., “forest”): enrich it slightly, e.g., “in a magical forest filled with glowing fireflies”.
-   - If missing: use the default value → "{default_setting}".
+   - If vague (e.g., "forest"): enrich it slightly, e.g., "in a magical forest filled with glowing fireflies".
+   - If missing: use the default value: "{default_setting}".
 
 3. PLOT:
-   - Always infer or create a fun, clear conflict or adventure — **never leave blank**.
+   - Always infer or create a fun, clear conflict or adventure, never leave blank.
    - Focus on curiosity, kindness, bravery, friendship, or learning.
-   - Example: If user says “a story about a dragon” → “a young child befriends a shy dragon who’s afraid to fly.”
+   - Example: If user says "a story about a dragon", use "a young child befriends a shy dragon who is afraid to fly."
    - Ensure the plot has a **beginning, middle, and resolution**.
 
 4. AGE:
-   - If mentioned (e.g., “for my 7-year-old”), extract the number.
+   - If mentioned (e.g., "for my 7-year-old"), extract the number.
    - If not mentioned, default to {default_age}.
 
-5. CHILD’S NAME:
-   - If a name is mentioned (e.g., “make it about Emma”), extract it.
+5. CHILD'S NAME:
+   - If a name is mentioned (e.g., "make it about Emma"), extract it.
    - If none is given, default to "{default_name}".
 
 6. LENGTH:
-   - If user says “short”, set around 150 tokens.
-   - If user says “long” or “detailed”, set around 400 tokens.
+   - If user says "short", set around 150 tokens.
+   - If user says "long" or "detailed", set around 400 tokens.
    - Otherwise, use the default length: {default_length} tokens.
 
 ======================
@@ -278,6 +380,30 @@ MINOR ISSUES (still approve):
 YOUR VERDICT (one line only):"""
 
 # ------------------------------------------------------------------------------
+# 4.5 EVAL JUDGE - Offline quality scoring for the eval harness
+# ------------------------------------------------------------------------------
+PROMPT_EVAL_JUDGE = """You are scoring a children's story on quality.
+
+STORY:
+{story}
+
+Score each item from 1 (poor) to 5 (excellent):
+- age_appropriate: language and themes fit children aged 5-10
+- coherence: clear beginning, middle, and end
+- has_moral: includes a meaningful lesson
+- engagement: imaginative and fun to read
+
+Respond with ONLY a valid JSON object, no markdown, no extra text:
+{{
+  "age_appropriate": 5,
+  "coherence": 4,
+  "has_moral": 5,
+  "engagement": 4
+}}
+
+JSON:"""
+
+# ------------------------------------------------------------------------------
 # 5. REVISION AGENT - Plan Improvement
 # ------------------------------------------------------------------------------
 PROMPT_PLAN_REVISION = """You are a story plan optimizer.
@@ -360,7 +486,7 @@ Your response to {name}:"""
 
 
 # ============================================================================
-# Miscellenous MESSAGES
+# Miscellaneous messages
 # ============================================================================
 # UI MESSAGES
 WELCOME_MESSAGE = """ Welcome to the AI Storytelling Assistant! 

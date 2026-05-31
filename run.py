@@ -13,7 +13,7 @@ def main():
     """Simple CLI for the storytelling agent"""
     
     if not config.OPENAI_API_KEY:
-        print("ERROR: No API key found. Set OPENAI_API_KEY in config.py")
+        print("ERROR: No API key found. Set the OPENAI_API_KEY environment variable.")
         return
     
     print("Initializing AI Storytelling Assistant...")

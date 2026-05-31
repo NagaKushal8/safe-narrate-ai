@@ -73,7 +73,7 @@ st.divider()
 
 
 if not config.OPENAI_API_KEY:
-    st.error(" No API key found! Please set OPENAI_API_KEY in config.py")
+    st.error(" No API key found! Please set the OPENAI_API_KEY environment variable.")
     st.stop()
 
 # Display chat history

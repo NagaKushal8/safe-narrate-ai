@@ -52,15 +52,15 @@ def talking_agent(state: StoryState) -> StoryState:
     user_input = state["user_input"]
     messages = state.get("messages", [])
     
-    # Check content safety first
-    is_safe, safety_message = config.is_appropriate_request(user_input)
+    # Check content safety first (layered input guardrail)
+    is_safe, safety_message, reason = config.check_input_safety(user_input)
     if not is_safe:
         # Reject inappropriate content
         state["intent"] = "chat"
         state["messages"].append({"role": "user", "content": user_input})
         state["messages"].append({"role": "assistant", "content": safety_message})
         state["final_story"] = safety_message
-        print(f"\n  Content filter: Inappropriate request blocked")
+        print(f"\n  Content filter: blocked ({reason})")
         return state
     
     # Keep last N messages for context
@@ -273,6 +273,13 @@ def revise_plan(state: StoryState) -> StoryState:
 def finalize_story(state: StoryState) -> StoryState:
     """Outputs final story to user"""
     story = state["story_draft"]
+
+    # Output guardrail: re-screen the generated story before sending it out
+    is_safe, safety_message, reason = config.check_output_safety(story)
+    if not is_safe:
+        story = safety_message
+        print(f"\n  Output filter: story blocked ({reason})")
+
     state["final_story"] = story
     
     print(f"\n{'='*60}")
@@ -315,9 +322,15 @@ def general_chat(state: StoryState) -> StoryState:
     )
     
     response = call_model(prompt, max_tokens=config.MAX_TOKENS_CHAT, temperature=config.TEMPERATURE_CHAT)
-    
+
+    # Output guardrail: chat replies are screened too
+    is_safe, safety_message, reason = config.check_output_safety(response)
+    if not is_safe:
+        response = safety_message
+        print(f"\n  Output filter: chat reply blocked ({reason})")
+
     print(f"\n{config.LOG_CHAT_RESPONSE.format(response=response)}\n")
-    
+
     state["messages"].append({"role": "assistant", "content": response})
     state["final_story"] = response
     
