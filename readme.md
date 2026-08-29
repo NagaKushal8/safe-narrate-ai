@@ -12,7 +12,6 @@ and an eval harness proves the safety works with a before/after scorecard.
 pip install -r requirements.txt
 export OPENAI_API_KEY="sk-..."        # PowerShell: $env:OPENAI_API_KEY = "sk-..."
 
-python run.py                         # command line
 streamlit run app.py                  # web UI
 ```
 
